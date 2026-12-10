@@ -20,7 +20,8 @@ from PIL import Image
 from pku_mcp import auth, campus, setup_page, sync
 
 TOOLS = {"auth_setup", "auth_status", "otp_code", "course_list", "course_hide", "assignment_list",
-         "announcement_list", "content_list", "attachment_download", "semester_sync", "schedule_list", "grade_list"}
+         "assignment_detail", "assignment_submit", "announcement_list", "content_list", "attachment_download",
+         "semester_sync", "schedule_list", "grade_list"}
 PROMPTS = {"init_semester", "weekly_plan", "homework"}
 SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
@@ -237,7 +238,7 @@ def test_semester_sync_layout_and_incremental(monkeypatch, tmp_path):
         {"content_id": "_2_1", "title": "第一讲", "kind": "文件", "trail": "教学内容", "text": "",
          "attachments": [{"name": "讲义.pdf", "url": "https://course.pku.edu.cn/bbcswebdav/a"}], "links": []},
         {"content_id": "_3_1", "title": "作业1", "kind": "作业", "trail": "课程作业", "text": "",
-         "due_at": "2026-11-20T23:59:00+08:00", "submitted": False,
+         "due_at": "2099-11-20T23:59:00+08:00", "submitted": False,
          "attachments": [{"name": "题目.pdf", "url": "https://course.pku.edu.cn/bbcswebdav/b"},
                          {"name": "录像.mp4", "url": "https://course.pku.edu.cn/bbcswebdav/big"}], "links": []}]}
     notes = {"fetched_at": "t", "items": [{"title": "开课通知", "posted_at": "2026-09-01T08:00:00+08:00",
@@ -266,8 +267,148 @@ def test_semester_sync_layout_and_incremental(monkeypatch, tmp_path):
     assert report["done"] and report["downloaded"] == ["示例课/资料/教学内容/第一讲/a.pdf", "示例课/作业/作业1/b.pdf"]
     assert report["skipped_large"] == [{"course": "示例课", "name": "录像.mp4", "mb": 500}]
     index = (tmp_path / "示例课" / "课程信息.md").read_text(encoding="utf-8")
-    assert "周一 第1-2节（08:00-09:50）理教101" in index and "| 2026-11-20 23:59 | 作业1 | 未交 |" in index
+    assert "周一 第1-2节（08:00-09:50）理教101" in index and "| 2099-11-20 23:59 | 作业1 | 未交 |" in index
     assert "[a.pdf](<资料/教学内容/第一讲/a.pdf>)" in index
     assert "[示例课](<示例课/课程信息.md>)" in (tmp_path / "README.md").read_text(encoding="utf-8")
     again = sync.sync(str(tmp_path))
     assert again["downloaded_count"] == 0 and len(fetched) == 2
+
+
+# ---- IAAA keyVersion 与作业提交 ---------------------------------------------
+
+def test_iaaa_token_sends_key_version_and_allows_missing_version(monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode()
+    auth.save_account("2300000000", "test-pass")
+    posted = []
+
+    def run_case(pubkey_payload):
+        posted.clear()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/isMobileAuthen.do"):
+                return httpx.Response(200, json={"authenMode": "否", "success": True})
+            if request.url.path.endswith("/getPublicKey.do"):
+                return httpx.Response(200, json=pubkey_payload)
+            if request.url.path.endswith("/oauthlogin.do"):
+                from urllib.parse import parse_qs
+                form = {k: v[0] for k, v in parse_qs(request.content.decode(), keep_blank_values=True).items()}
+                posted.append(form)
+                decrypted = private_key.decrypt(base64.b64decode(form["password"]), padding.PKCS1v15()).decode()
+                assert decrypted == "test-pass"
+                return httpx.Response(200, json={"success": True, "token": "tok-123"})
+            raise AssertionError(request.url)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            return auth.iaaa_token(http, "blackboard", "http://course.pku.edu.cn/cb", force=True)
+
+    assert run_case({"success": True, "key": pem, "version": "202612"}) == "tok-123"
+    assert posted[-1]["keyVersion"] == "202612"
+
+    assert run_case({"success": True, "key": pem}) == "tok-123"
+    assert posted[-1]["keyVersion"] == ""
+
+
+def _synthetic_upload_form_html(course_id="_1_1", content_id="_2_1"):
+    inputs = "".join(
+        f'<input type="hidden" name="{name}" value="val-{name}"/>'
+        for name in campus.SUBMIT_FORM_FIELDS
+    )
+    return (
+        f'<html><body><div id="contentPanel">到期日期 2026年12月20日 星期日 下午11:59</div>'
+        f'<form id="uploadAssignmentFormId">{inputs}</form></body></html>'
+    )
+
+
+def _synthetic_view_html(submitted=False, filename="2300000000-示例-hw1.pdf"):
+    if not submitted:
+        return '<html><body><div id="contentPanel">到期日期 2026年12月20日 星期日 下午11:59</div></body></html>'
+    return (
+        '<html><body><div id="contentPanel">'
+        '到期日期 2026年12月20日 星期日 下午11:59'
+        '<h3 id="currentAttempt_label">尝试 26-12-10 上午11:45</h3>'
+        f'<ul id="currentAttempt_submissionList"><li><a href="/bbcswebdav/x">{filename}</a></li></ul>'
+        '<input id="aggregateGrade" value="95"/>'
+        '<span id="aggregateGrade_pointsPossible">/100</span>'
+        '</div></body></html>'
+    )
+
+
+def test_submit_assignment_preview_confirm_and_errors(monkeypatch, tmp_path):
+    hw = tmp_path / "2300000000-示例-hw1.pdf"
+    hw.write_bytes(b"%PDF-1.4\nhello")
+    empty = tmp_path / "empty.pdf"
+    empty.write_bytes(b"")
+
+    state = {"submitted": False, "posts": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.params.get("mode") == "view":
+            return httpx.Response(200, text=_synthetic_view_html(submitted=state["submitted"], filename=hw.name))
+        if request.method == "GET" and request.url.params.get("action") == "newAttempt":
+            if state.get("closed"):
+                return httpx.Response(200, text="<html><body>已达最大提交次数</body></html>")
+            return httpx.Response(200, text=_synthetic_upload_form_html())
+        if request.method == "POST" and request.url.params.get("action") == "submit":
+            body = request.content.decode("utf-8", "replace")
+            state["posts"].append((dict(request.headers), body))
+            if state.get("server_error"):
+                return httpx.Response(200, text="尝试呈现错误页面时发生严重的内部错误")
+            state["submitted"] = True
+            return httpx.Response(200, text="<html><body>提交成功</body></html>")
+        raise AssertionError((request.method, str(request.url)))
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(campus.bb, "http", mock_http)
+    # 预先写入课程缓存，确认提交后会清理该缓存
+    cache_file = auth.HOME / "cache" / "course-_1_1.json"
+    auth.write_private(cache_file, {"cached_at": 9999999999, "data": {}})
+
+    # 1. 预检：不发 POST
+    preview = campus.submit_assignment("_1_1", "_2_1", hw, comment="备注", confirm=False)
+    assert preview["status"] == "preview" and preview["can_submit"] is True
+    assert preview["file"]["name"] == hw.name and preview["file"]["mime_type"] == "application/pdf"
+    assert preview["comment_length"] == 2 and not state["posts"]
+    assert cache_file.exists()
+
+    # 2. 真实提交：发 multipart POST、清缓存、复查已交
+    receipt = campus.submit_assignment("_1_1", "_2_1", hw, text="正文", comment="备注", confirm=True)
+    assert receipt["status"] == "submitted" and receipt["verified"] is True
+    assert receipt["assignment"]["submitted"] is True
+    assert receipt["assignment"]["submitted_files"] == [hw.name]
+    assert receipt["assignment"]["grade"] == "95"
+    assert not cache_file.exists()
+    assert len(state["posts"]) == 1
+    headers, body = state["posts"][0]
+    assert headers.get("origin") == campus.BB
+    assert 'name="blackboard.platform.security.NonceUtil.nonce"' in body
+    assert 'name="dispatch"\r\n\r\nsubmit' in body
+    assert f'name="newFile_LocalFile0"; filename="{hw.name}"' in body
+    assert "Content-Type: application/pdf" in body
+    assert "val-attempt_id" in body
+
+    # 3. 实时查看单项作业详情
+    inspected = campus.assignment_inspect("_1_1", "_2_1")
+    assert inspected["can_submit"] is True and inspected["submitted_files"] == [hw.name]
+
+    # 4. 异常分支：缺失文件、空文件、表单关闭、服务端报错
+    with pytest.raises(FileNotFoundError):
+        campus.submit_assignment("_1_1", "_2_1", tmp_path / "missing.pdf")
+    with pytest.raises(ValueError):
+        campus.submit_assignment("_1_1", "_2_1", empty)
+
+    state["closed"] = True
+    closed_preview = campus.submit_assignment("_1_1", "_2_1", hw, confirm=False)
+    assert closed_preview["status"] == "cannot_submit" and closed_preview["can_submit"] is False
+    with pytest.raises(RuntimeError):
+        campus.submit_assignment("_1_1", "_2_1", hw, confirm=True)
+
+    state["closed"] = False
+    state["server_error"] = True
+    with pytest.raises(RuntimeError):
+        campus.submit_assignment("_1_1", "_2_1", hw, confirm=True)

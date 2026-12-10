@@ -6,6 +6,8 @@
     pku-mcp otp bind [--qr 图片 | --clipboard | --stdin] [--replace]
     pku-mcp otp code | otp status | otp unbind
     pku-mcp sync [--dest 目录]     整理本学期资料
+    pku-mcp assignments [--all]   查看作业与 course_id / content_id
+    pku-mcp submit <course_id> <content_id> <文件> [--yes]
     pku-mcp status | check [--force] | logout | forget
 """
 import argparse
@@ -116,6 +118,19 @@ def main() -> None:
     p = sub.add_parser("sync", help="整理本学期资料到本机")
     p.add_argument("--dest")
     p.add_argument("--max-file-mb", type=int, default=100)
+    p = sub.add_parser("assignments", help="列出教学网作业与 course_id / content_id")
+    p.add_argument("--course", help="只看指定 course_id")
+    p.add_argument("--all", action="store_true", help="包含已提交作业")
+    p.add_argument("--include-hidden", action="store_true", help="包含已隐藏课程")
+    p.add_argument("--refresh", action="store_true", help="忽略缓存强制刷新")
+    p.add_argument("--json", action="store_true", help="输出原始 JSON")
+    p = sub.add_parser("submit", help="向教学网提交作业附件（默认先预检确认）")
+    p.add_argument("course_id", help="课程 ID（如 _104194_1）")
+    p.add_argument("content_id", help="作业内容 ID（如 _1733803_1）")
+    p.add_argument("file", help="待提交的本地文件路径")
+    p.add_argument("--text", default="", help="可选的在线提交正文")
+    p.add_argument("--comment", default="", help="可选的提交附言")
+    p.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接提交")
     sub.add_parser("status", help="查看本机配置和 MCP 启动命令")
     p = sub.add_parser("check", help="用真实账号登录并读取数据")
     p.add_argument("--force", action="store_true", help="忽略失败冷却")
@@ -148,6 +163,40 @@ def main() -> None:
             if report["done"]:
                 break
         print(f"学期资料在 {report['root']}")
+    elif args.command == "assignments":
+        from . import campus
+        data = campus.assignments(course_id=args.course, include_submitted=args.all,
+                                  include_hidden=args.include_hidden, refresh=args.refresh)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            for item in data["items"]:
+                due = item.get("due_at") or item.get("deadline_raw") or "无截止"
+                state = "已交" if item.get("submitted") else "未交"
+                print(f"[{state}] {due} | {item['course']} | {item['title']}  ({item['course_id']} {item['content_id']})")
+            if not data["items"]:
+                print("没有符合条件的作业。")
+    elif args.command == "submit":
+        from . import campus
+        preview = campus.submit_assignment(args.course_id, args.content_id, args.file,
+                                           text=args.text, comment=args.comment, confirm=False)
+        info = preview["file"]
+        asg = preview["assignment"]
+        print(f"课程/作业：{args.course_id} / {args.content_id}")
+        print(f"截止时间：{asg.get('due_at') or asg.get('deadline_raw') or '未注明'}")
+        print(f"已有尝试：{', '.join(asg.get('attempts') or []) or '无'}")
+        print(f"待交文件：{info['name']}（{info['bytes']} 字节，SHA-256: {info['sha256'][:16]}…）")
+        if not preview["can_submit"]:
+            raise SystemExit(preview["message"])
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise SystemExit("非交互终端提交请加 --yes 确认。")
+            ans = input("确认提交该文件到教学网？[y/N] ").strip().lower()
+            if ans not in ("y", "yes"):
+                raise SystemExit("已取消提交。")
+        receipt = campus.submit_assignment(args.course_id, args.content_id, args.file,
+                                           text=args.text, comment=args.comment, confirm=True)
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
     elif args.command == "status":
         print(json.dumps({**auth.status(), "mcp_command": mcp_command()}, ensure_ascii=False, indent=2))
     elif args.command == "check":

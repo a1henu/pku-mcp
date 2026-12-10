@@ -1,10 +1,12 @@
 """教学网（course.pku.edu.cn）与校内信息门户的直连客户端。
 
-会话失效时自动用保存的凭据和 OTP 重新登录，不依赖 pku3b 或浏览器。只读取页面，
-不触发提交、预约等写操作；页面正文属于不可信数据，只作为数据返回。
+会话失效时自动用保存的凭据和 OTP 重新登录，不依赖 pku3b 或浏览器。默认以只读查询和下载为主；
+作业提交（submit_assignment）默认预检，仅在显式 confirm=True 时向教学网上传文件。
+页面正文属于不可信数据，只作为数据返回。
 """
 import hashlib
 import json
+import mimetypes
 import os
 import random
 import re
@@ -171,6 +173,14 @@ def cache(key: str, refresh: bool, build) -> dict:
     return data
 
 
+def invalidate_cache(key: str) -> None:
+    path = auth.HOME / "cache" / f"{key}.json"
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 # ---- 教学网 ---------------------------------------------------------------
 
 def courses(include_history: bool = False, refresh: bool = False) -> dict:
@@ -205,23 +215,184 @@ def course_menu(course_id: str) -> tuple[str, BeautifulSoup]:
     return url, bb.page(url)
 
 
+def _submitted_files(soup: BeautifulSoup) -> list[str]:
+    files, seen = [], set()
+    for a in soup.select("#currentAttempt_submissionList a, .attemptFiles a, a.genericFile"):
+        name = " ".join(a.get_text(" ", strip=True).split())
+        if name and name not in seen:
+            seen.add(name)
+            files.append(name)
+    return files
+
+
+def _deadline_from_soup(soup: BeautifulSoup) -> str | None:
+    text = " ".join(clean(soup.select_one("#contentPanel") or soup.body).split())
+    raw = re.search(r"到期日期\s*(\d{4}年\d{1,2}月\d{1,2}日(?:\s*星期.)?(?:\s*(?:上午|下午)\s*\d{1,2}:\d{2})?)", text)
+    return raw[1] if raw else None
+
+
 def assignment_detail(course_id: str, content_id: str) -> dict:
     url = BB + "/webapps/assignment/uploadAssignment?" + urlencode(
         {"mode": "view", "content_id": content_id, "course_id": course_id})
     soup = bb.page(url)
-    text = " ".join(clean(soup.select_one("#contentPanel") or soup.body).split())
-    raw = re.search(r"到期日期\s*(\d{4}年\d{1,2}月\d{1,2}日(?:\s*星期.)?(?:\s*(?:上午|下午)\s*\d{1,2}:\d{2})?)", text)
+    deadline_raw = _deadline_from_soup(soup)
     attempts = [" ".join(x.get_text(" ", strip=True).split()) for x in soup.select("h3#currentAttempt_label")]
+    submitted_files = _submitted_files(soup)
     last = re.search(r"(\d{2})-(\d{1,2})-(\d{1,2})\s*(上午|下午)\s*(\d{1,2}):(\d{2})", attempts[-1] if attempts else "")
     grade = soup.select_one("input#aggregateGrade")
-    detail = {"deadline_raw": raw[1] if raw else None, "due_at": cn_time(raw[1] if raw else None),
+    detail = {"deadline_raw": deadline_raw, "due_at": cn_time(deadline_raw),
               "submitted": bool(attempts), "attempts": attempts,
+              "submitted_files": submitted_files,
               "last_submitted_at": cn_time("20{}年{}月{}日 {}{}:{}".format(*last.groups())) if last else None,
               "points_possible": clean(soup.select_one("#aggregateGrade_pointsPossible")).lstrip("/") or None,
               "url": url}
     if grade is not None and grade.get("value", "").strip() not in ("", "-"):
         detail["grade"] = grade["value"].strip()
     return detail
+
+
+SUBMIT_FORM_FIELDS = (
+    "attempt_id",
+    "blackboard.platform.security.NonceUtil.nonce",
+    "blackboard.platform.security.NonceUtil.nonce.ajax",
+    "content_id",
+    "course_id",
+    "isAjaxSubmit",
+    "lu_link_id",
+    "mode",
+    "recallUrl",
+    "remove_file_id",
+    "studentSubmission.text_f",
+    "studentSubmission.text_w",
+    "studentSubmission.type",
+    "student_commentstext_f",
+    "student_commentstext_w",
+    "student_commentstype",
+    "textbox_prefix",
+)
+
+
+def _extract_submit_fields(soup: BeautifulSoup) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for selector in ("form#uploadAssignmentFormId input", "div.field input"):
+        for tag in soup.select(selector):
+            name = tag.get("name")
+            value = tag.get("value")
+            if name is not None and value is not None:
+                fields[name] = value
+    return fields
+
+
+def _fetch_upload_form(course_id: str, content_id: str) -> tuple[BeautifulSoup, dict[str, str]]:
+    url = BB + "/webapps/assignment/uploadAssignment?" + urlencode(
+        {"action": "newAttempt", "content_id": content_id, "course_id": course_id})
+    soup = bb.page(url)
+    return soup, _extract_submit_fields(soup)
+
+
+def assignment_inspect(course_id: str, content_id: str) -> dict:
+    """实时查询单项作业详情、已交文件名以及当前是否仍可提交。"""
+    detail = assignment_detail(course_id, content_id)
+    form_soup, fields = _fetch_upload_form(course_id, content_id)
+    missing = [name for name in SUBMIT_FORM_FIELDS if name not in fields]
+    if not detail.get("deadline_raw"):
+        raw = _deadline_from_soup(form_soup)
+        if raw:
+            detail["deadline_raw"] = raw
+            detail["due_at"] = cn_time(raw)
+    return {"course_id": course_id, "content_id": content_id, "fetched_at": now(),
+            "can_submit": not missing, **detail}
+
+
+def submit_assignment(course_id: str, content_id: str, file_path: str | Path,
+                      text: str = "", comment: str = "", confirm: bool = False) -> dict:
+    """向教学网提交作业附件。
+
+    默认 confirm=False 仅作预检，不发送上传请求；confirm=True 时按 Blackboard 表单协议上传，
+    清除对应课程缓存，并重新查询提交记录作复核。
+    """
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到待提交文件：{path}")
+    payload = path.read_bytes()
+    if not payload:
+        raise ValueError(f"待提交文件为空：{path}")
+    filename = path.name
+    mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    file_info = {"path": str(path), "name": filename, "bytes": len(payload),
+                 "sha256": hashlib.sha256(payload).hexdigest(), "mime_type": mime_type}
+
+    before = assignment_detail(course_id, content_id)
+    form_soup, fields = _fetch_upload_form(course_id, content_id)
+    if not before.get("deadline_raw"):
+        raw = _deadline_from_soup(form_soup)
+        if raw:
+            before["deadline_raw"] = raw
+            before["due_at"] = cn_time(raw)
+    missing = [name for name in SUBMIT_FORM_FIELDS if name not in fields]
+    can_submit = not missing
+
+    if not confirm:
+        return {
+            "status": "preview" if can_submit else "cannot_submit",
+            "course_id": course_id,
+            "content_id": content_id,
+            "can_submit": can_submit,
+            "file": file_info,
+            "text_length": len(text),
+            "comment_length": len(comment),
+            "assignment": before,
+            "message": ("预检通过，尚未上传。请向用户确认课程、作业、文件名和提交次数限制，获明确同意后再传 confirm=true 提交。"
+                        if can_submit else "当前页面未找到可提交表单，该作业可能已关闭或已达提交次数上限。"),
+        }
+
+    if not can_submit:
+        raise RuntimeError(f"当前无法提交该作业（缺少表单字段：{', '.join(missing[:5])}），可能已关闭或已达提交次数上限")
+
+    multipart: list[tuple[str, tuple[str | None, str | bytes] | tuple[str, bytes, str]]] = [
+        (name, (None, fields[name])) for name in SUBMIT_FORM_FIELDS
+    ]
+    multipart.extend([
+        ("studentSubmission.text", (None, text)),
+        ("student_commentstext", (None, comment)),
+        ("dispatch", (None, "submit")),
+        ("newFile_artifactFileId", (None, "undefined")),
+        ("newFile_artifactType", (None, "undefined")),
+        ("newFile_artifactTypeResourceKey", (None, "undefined")),
+        ("newFile_attachmentType", (None, "L")),
+        ("newFile_fileId", (None, "new")),
+        ("newFile_linkTitle", (None, filename)),
+        ("newFilefilePickerLastInput", (None, "dummyValue")),
+        ("newFile_LocalFile0", (filename, payload, mime_type)),
+        ("useless", (None, "")),
+    ])
+
+    response = bb.client().post(
+        BB + "/webapps/assignment/uploadAssignment",
+        params={"action": "submit"},
+        headers={"Origin": BB, "Accept": "*/*"},
+        files=multipart,
+    )
+    if bb.expired(response):
+        raise auth.AuthError("session_rejected", "提交时教学网登录已失效，请重新尝试")
+    if response.status_code >= 400 or "尝试呈现错误页面时发生严重的内部错误" in response.text:
+        raise RuntimeError(f"教学网拒绝提交（HTTP {response.status_code}），请先复查作业页面状态")
+
+    invalidate_cache(f"course-{course_id}")
+    after = assignment_detail(course_id, content_id)
+    verified = bool(after["submitted"]) and (
+        filename in after.get("submitted_files", [])
+        or len(after["attempts"]) > len(before["attempts"])
+    )
+    return {
+        "status": "submitted",
+        "course_id": course_id,
+        "content_id": content_id,
+        "submitted_at": now(),
+        "file": file_info,
+        "verified": verified,
+        "assignment": after,
+    }
 
 
 def course_contents(course_id: str, refresh: bool = False) -> dict:
@@ -271,8 +442,9 @@ def course_contents(course_id: str, refresh: bool = False) -> dict:
     return cache(f"course-{course_id}", refresh, build)
 
 
-ASSIGNMENT_FIELDS = ("content_id", "title", "due_at", "deadline_raw", "submitted", "last_submitted_at", "attempts", "grade",
-                     "points_possible", "text", "text_truncated", "attachments", "links", "trail", "url")
+ASSIGNMENT_FIELDS = ("content_id", "title", "due_at", "deadline_raw", "submitted", "last_submitted_at",
+                     "attempts", "submitted_files", "grade", "points_possible", "text", "text_truncated",
+                     "attachments", "links", "trail", "url")
 
 
 def assignments(course_id: str | None = None, include_submitted: bool = False,

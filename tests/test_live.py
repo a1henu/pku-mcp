@@ -40,6 +40,10 @@ async def run(files: str):
         grades = await call("grade_list")
         print(f"课程 {len(courses)} 门；作业 {len(work['items'])} 项（未交 {sum(not i['submitted'] for i in work['items'])}）；"
               f"公告 {notes['total']} 条；课表 {len(table['items'])} 段；成绩 {len(grades['terms'])} 个学期")
+        if work["items"]:
+            sample = work["items"][0]
+            detail = await call("assignment_detail", {"course_id": sample["course_id"], "content_id": sample["content_id"]})
+            assert "can_submit" in detail and detail["course_id"] == sample["course_id"]
         contents = await call("content_list", {"course_id": courses[0]["course_id"]})
         files = [f for item in contents["items"] + notes["items"] for f in item["attachments"]]
         if files:

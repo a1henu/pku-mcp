@@ -29,7 +29,9 @@ Agent 会调用 `semester_sync`，把每门课的课件、作业附件、公告�
 
 | 你可以说 | 用到的工具 |
 | --- | --- |
-| 「这周还有哪些作业没交？」 | `assignment_list`：截止时间、是否已交、提交时间、成绩、作业要求和附件 |
+| 「这周还有哪些作业没交？」 | `assignment_list`：截止时间、是否已交、提交时间、已交文件名、成绩、要求和附件 |
+| 「看看这份作业还能不能重交、之前交了什么文件」 | `assignment_detail`：实时查单项作业详情与 `can_submit` 状态 |
+| 「帮我把这份 PDF 交上去」 | `assignment_submit`：默认 `confirm=false` 预检，获你明确同意后再传 `confirm=true` 上传并复核 |
 | 「最近有什么新公告？」 | `announcement_list` |
 | 「明天几点在哪上课？」「离散数学什么时候考试？」 | `schedule_list`：节次和钟点、教室、老师、单双周、考试安排 |
 | 「NLP 的课件里有没有讲 Transformer？」 | `content_list`：一门课的全部内容，可按关键词找 |
@@ -41,7 +43,7 @@ Agent 会调用 `semester_sync`，把每门课的课件、作业附件、公告�
 
 > 「帮我做计算机网络的 lab2。」
 
-Agent 会找到作业要求和截止时间，把附件同步到 `课程/作业/作业名/` 文件夹，然后在这个文件夹里和你一起写。**它不会替你在教学网上提交**，最后会提醒你提交方式和截止时间。
+Agent 会找到作业要求和截止时间，把附件同步到 `课程/作业/作业名/` 文件夹，然后在这个文件夹里和你一起写。完成后会先调用 `assignment_submit(confirm=false)` 核对文件名、截止时间和是否限次提交，**只在你明确确认后才替你上传并复核回执**。
 
 ## 预设流程
 
@@ -51,7 +53,7 @@ Agent 会找到作业要求和截止时间，把附件同步到 `课程/作业/�
 | --- | --- |
 | `init_semester` 开学初始化 | 检查登录 → 确认课程 → 整理全部资料 → 给出学期概览 |
 | `weekly_plan` 本周要做什么 | 未交作业 + 最近公告 + 今明两天的课，排成待办清单 |
-| `homework` 帮我写作业 | 找作业 → 下载附件 → 一起完成（不提交） |
+| `homework` 帮我写作业 | 找作业 → 下载附件 → 一起完成 → 预检并等你确认后提交 |
 
 ## 账号相关
 
@@ -75,6 +77,8 @@ Agent 会找到作业要求和截止时间，把附件同步到 `课程/作业/�
 ```
 pku-mcp setup            打开配置网页（--terminal 改在终端输入）
 pku-mcp sync             整理本学期资料（--dest 指定位置）
+pku-mcp assignments      列出未交作业和 course_id / content_id（--all 含已交）
+pku-mcp submit <course_id> <content_id> <文件>  预检确认后提交作业（--yes 跳过交互确认）
 pku-mcp check            用真实账号检查登录和各项数据
 pku-mcp status           查看配置和 MCP 启动命令
 pku-mcp otp code         显示当前手机令牌口令
