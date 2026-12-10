@@ -253,11 +253,13 @@ def iaaa_token(http: httpx.Client, appid: str, redirect: str, force: bool = Fals
         if mode not in {"OTP", "否", None}:
             raise AuthError("unsupported_second_factor", f"IAAA 要求 {mode} 验证，需本人在网页完成")
         need_otp = mode == "OTP"
-        pem = http.get(f"{IAAA}/getPublicKey.do").json()["key"]
+        pub = http.get(f"{IAAA}/getPublicKey.do").json()
+        pem, key_version = pub["key"], pub.get("version", "")
         for attempt in range(2):
             otp = _fresh_otp() if need_otp else ""
             response = http.post(f"{IAAA}/oauthlogin.do", data={
                 "appid": appid, "userName": username, "password": _encrypt(pem, password),
+                "keyVersion": key_version,
                 "randCode": "", "smsCode": "", "otpCode": otp, "redirUrl": redirect})
             if need_otp:
                 _update_state(otp_used_at=time.time())
