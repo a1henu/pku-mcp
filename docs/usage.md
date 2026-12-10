@@ -79,6 +79,7 @@ pku-mcp setup            打开配置网页（--terminal 改在终端输入）
 pku-mcp sync             整理本学期资料（--dest 指定位置）
 pku-mcp assignments      列出未交作业和 course_id / content_id（--all 含已交）
 pku-mcp submit <course_id> <content_id> <文件>  预检确认后提交作业（--yes 跳过交互确认）
+pku-mcp update [--check] 检查更新或一键更新到最新版本
 pku-mcp check            用真实账号检查登录和各项数据
 pku-mcp status           查看配置和 MCP 启动命令
 pku-mcp otp code         显示当前手机令牌口令

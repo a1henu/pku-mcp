@@ -1,6 +1,6 @@
 [project]
 name = "pku-mcp"
-version = "0.4.0"
+version = "0.4.1"
 description = "让 AI Agent 读北大教学网、交作业、查课表和成绩的本地 MCP 服务：自动登录、自动手机令牌、学期资料整理"
 readme = "README.md"
 license = "MIT"

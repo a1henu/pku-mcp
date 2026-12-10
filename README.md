@@ -61,13 +61,13 @@
 
 **没开手机令牌能用吗？** 能，跳过令牌那一步就行。开了令牌但不想交给电脑也可以：目前作业、公告、资料登录时不需要令牌，只有课表和成绩需要。
 
-**怎么更新？** 跟 AI 说「帮我更新 pku-mcp」，或者自己运行：
+**怎么更新？** 在终端运行 `pku-mcp update`（或跟 AI 说「帮我更新 pku-mcp」）；如果装的是 0.4.0 及更早版本，先运行一次：
 
 ```sh
 uv tool install --reinstall --refresh --python 3.12 https://github.com/a1henu/pku-mcp/archive/refs/heads/main.zip
 ```
 
-Windows 上请先退出 AI 应用再更新。
+每次查状态或遇到登录失败时，pku-mcp 会匿名检查 GitHub 是否有新版本并提醒你（24 小时缓存，不发送任何账号信息；设 `PKU_MCP_NO_UPDATE_CHECK=1` 可关闭）。Windows 上请先退出 AI 应用再更新。
 
 **改了密码 / 换了令牌？** 跟 AI 说「打开 pku-mcp 配置页」，或在终端运行 `pku-mcp setup`。
 

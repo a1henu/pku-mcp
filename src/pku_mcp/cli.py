@@ -8,6 +8,7 @@
     pku-mcp sync [--dest 目录]     整理本学期资料
     pku-mcp assignments [--all]   查看作业与 course_id / content_id
     pku-mcp submit <course_id> <content_id> <文件> [--yes]
+    pku-mcp update [--check]      检查或更新到最新版本
     pku-mcp status | check [--force] | logout | forget
 """
 import argparse
@@ -131,6 +132,9 @@ def main() -> None:
     p.add_argument("--text", default="", help="可选的在线提交正文")
     p.add_argument("--comment", default="", help="可选的提交附言")
     p.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接提交")
+    p = sub.add_parser("update", help="检查更新或一键更新 pku-mcp 到最新版本")
+    p.add_argument("--check", action="store_true", help="只检查是否有新版本，不执行安装")
+    p.add_argument("--python", default="3.12", help="安装使用的 Python 版本（默认 3.12）")
     sub.add_parser("status", help="查看本机配置和 MCP 启动命令")
     p = sub.add_parser("check", help="用真实账号登录并读取数据")
     p.add_argument("--force", action="store_true", help="忽略失败冷却")
@@ -197,8 +201,33 @@ def main() -> None:
         receipt = campus.submit_assignment(args.course_id, args.content_id, args.file,
                                            text=args.text, comment=args.comment, confirm=True)
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    elif args.command == "update":
+        from . import updater
+        upd = updater.check_update(force=True)
+        if args.check:
+            if upd:
+                print(f"发现新版本：v{upd['latest']}（当前 v{upd['current']}）")
+                if upd.get("title"):
+                    print(f"说明：{upd['title']}")
+                print(f"详情：{upd['release_url']}")
+                print("运行 `pku-mcp update` 即可更新。")
+            else:
+                print(f"当前已是最新版本（v{updater.current_version()}）。")
+            return
+        if upd:
+            print(f"正在更新：v{upd['current']} -> v{upd['latest']} …")
+        else:
+            print(f"正在从最新主分支重装 pku-mcp（当前 v{updater.current_version()}）…")
+        code = updater.run_update(python=args.python)
+        if code != 0:
+            raise SystemExit(code)
+        print("更新完成。请重启正在使用 pku-mcp 的 AI 应用以加载新版本。")
     elif args.command == "status":
-        print(json.dumps({**auth.status(), "mcp_command": mcp_command()}, ensure_ascii=False, indent=2))
+        from . import updater
+        info = {**auth.status(), "version": updater.current_version(), "mcp_command": mcp_command()}
+        if upd := updater.check_update():
+            info["update_available"] = upd
+        print(json.dumps(info, ensure_ascii=False, indent=2))
     elif args.command == "check":
         from .campus import acceptance
         sys.exit(acceptance(force=args.force))

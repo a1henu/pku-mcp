@@ -17,7 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image
 
-from pku_mcp import auth, campus, setup_page, sync
+from pku_mcp import auth, campus, server, setup_page, sync, updater
 
 TOOLS = {"auth_setup", "auth_status", "otp_code", "course_list", "course_hide", "assignment_list",
          "assignment_detail", "assignment_submit", "announcement_list", "content_list", "attachment_download",
@@ -412,3 +412,77 @@ def test_submit_assignment_preview_confirm_and_errors(monkeypatch, tmp_path):
     state["server_error"] = True
     with pytest.raises(RuntimeError):
         campus.submit_assignment("_1_1", "_2_1", hw, confirm=True)
+
+
+# ---- 版本检查与自更新 -------------------------------------------------------
+
+def test_updater_version_comparison_and_cache(monkeypatch):
+    assert updater.is_newer("v0.5.0", "0.4.1") is True
+    assert updater.is_newer("0.10.0", "0.4.9") is True
+    assert updater.is_newer("v0.4.1", "0.4.1") is False
+    assert updater.is_newer("0.4.0", "0.4.1") is False
+
+    monkeypatch.delenv("PKU_MCP_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.setattr(updater, "current_version", lambda: "0.4.0")
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(200, request=httpx.Request("GET", url), json={
+            "tag_name": "v0.4.1",
+            "html_url": "https://github.com/a1henu/pku-mcp/releases/tag/v0.4.1",
+            "name": "v0.4.1：新增版本检查",
+        })
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    first = updater.check_update()
+    assert first is not None and first["latest"] == "0.4.1" and first["current"] == "0.4.0"
+    assert first["cli"] == "pku-mcp update"
+    # 24 小时缓存内不再请求 GitHub
+    second = updater.check_update()
+    assert second == first and len(calls) == 1
+
+    # 禁用环境变量跳过检查
+    monkeypatch.setenv("PKU_MCP_NO_UPDATE_CHECK", "1")
+    assert updater.check_update() is None
+
+    # 断网静默失败，保留此前已知更新或返回 None
+    monkeypatch.delenv("PKU_MCP_NO_UPDATE_CHECK", raising=False)
+    def offline(url, **kwargs):
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr(httpx, "get", offline)
+    # 强制检查失败时回退到上次成功缓存的提示，不抛异常
+    fallback = updater.check_update(force=True)
+    assert fallback is not None and fallback["latest"] == "0.4.1"
+
+
+def test_login_failed_attaches_update_notice_and_run_update(monkeypatch):
+    monkeypatch.setattr(updater, "current_version", lambda: "0.4.0")
+    monkeypatch.setattr(updater, "check_update", lambda force=False: {
+        "current": "0.4.0", "latest": "0.4.1",
+        "release_url": "https://github.com/a1henu/pku-mcp/releases/tag/v0.4.1",
+        "cli": "pku-mcp update", "command": updater.UPDATE_COMMAND,
+    })
+
+    # auth_status 携带版本与更新提示
+    st = anyio.run(server.auth_status)
+    assert st["version"] == "0.4.0" and st["update_available"]["latest"] == "0.4.1"
+
+    # login_failed 时 next_step 优先提示更新
+    def fail_courses(*args, **kwargs):
+        raise auth.AuthError("login_failed", "IAAA E01")
+    monkeypatch.setattr(campus, "courses", fail_courses)
+    err = anyio.run(server.course_list)
+    assert err["status"] == "login_failed"
+    assert err["update_available"]["latest"] == "0.4.1"
+    assert "pku-mcp update" in err["next_step"]
+
+    # run_update 调用 uv tool install --reinstall --refresh
+    ran = []
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/local/bin/uv")
+    class DummyProc:
+        returncode = 0
+    monkeypatch.setattr(updater.subprocess, "run", lambda cmd: ran.append(cmd) or DummyProc())
+    assert updater.run_update(python="3.12") == 0
+    assert ran == [["/usr/local/bin/uv", "tool", "install", "--reinstall", "--refresh",
+                    "--python", "3.12", updater.INSTALL_URL]]
